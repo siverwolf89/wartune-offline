@@ -1,0 +1,82 @@
+# Wartune Reborn - Hướng dẫn nhanh (Portable)
+
+## Cài đặt lần đầu (5 phút)
+
+### Bước 1: Download CDN assets
+
+CDN assets (9.6 GB) không có trong package. Bạn cần download/copy riêng:
+
+- Tìm file `Wartune Reborn CDN (English v1.20261101).zip`
+- Giải nén vào `Wartune-Clean/`
+- Kết quả: `Wartune-Clean/Wartune Reborn CDN (English v1.20261101)/`
+
+### Bước 2: Chạy SETUP.bat
+
+Double-click `SETUP.bat` — tự động:
+- Kiểm tra Python và uv (đã có sẵn)
+- Cài dependencies
+- Khởi tạo database
+
+### Bước 3: Chơi game
+
+Double-click `START-GAME.bat` — tự động:
+- Khởi động server + portal
+- Mở Flash Player với game
+
+## Tạo account
+
+Lần đầu vào game, tạo account mới:
+- Username: bất kỳ
+- Password: bất kỳ
+- Server: chọn server có sẵn
+
+## Các file quan trọng
+
+| File | Mục đích |
+|------|----------|
+| `START-GAME.bat` | Khởi động game (server + portal + Flash) |
+| `SETUP.bat` | Cài đặt lần đầu |
+| `PLAY-FLASH.bat` | Mở game (nếu server đã chạy) |
+| `RESTART-SERVER.bat` | Restart server |
+| `FIX-LOADING.bat` | Fix lỗi loading 99% |
+
+## Cấu trúc thư mục
+
+```
+Wartune-Clean/
+├── python/              # Python portable (không cần cài)
+├── uv.exe               # uv package manager
+├── server/              # Game server
+│   ├── src/            # Source code
+│   ├── portal/         # Web portal
+│   ├── data/           # Database
+│   └── tools/          # Utilities
+├── flash-player/        # Flash Player
+├── Wartune Reborn CDN (English v1.20261101)/  # Game assets (download riêng)
+├── SETUP.bat           # Cài đặt lần đầu
+├── START-GAME.bat      # Khởi động game
+├── PLAY-FLASH.bat      # Mở game
+├── RESTART-SERVER.bat  # Restart server
+└── FIX-LOADING.bat     # Fix loading
+```
+
+## Troubleshooting
+
+### Game không load
+- Chạy `FIX-LOADING.bat`
+- Check CDN folder có đúng vị trí không
+
+### Server không start
+- Check `python/python.exe` có tồn tại không
+- Check `uv.exe` có tồn tại không
+- Check ports 8080, 8090, 5000, 5001, 843 không bị chiếm
+
+### CDN 404 errors
+- Check `Wartune Reborn CDN (English v1.20261101)/` có trong `Wartune-Clean/` không
+
+## Ghi chú
+
+- **Python portable** — không cần cài Python system-wide
+- **Database sạch** — không có accounts của người tạo
+- **Events đã mở vĩnh viễn** — tất cả timed events active
+- **Recharge** — dùng portal `/nap` để nạp ảo

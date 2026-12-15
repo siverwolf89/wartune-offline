@@ -1,0 +1,44 @@
+# CDN Assets - Download riêng
+
+CDN assets (9.6 GB) không có trong package này vì quá lớn để gửi qua internet.
+
+## Cách lấy CDN assets:
+
+### Option 1: Copy từ máy bạn
+Nếu bạn đã có `Wartune Reborn CDN (English v1.20261101)` folder, copy nó vào:
+```
+Wartune-Clean/
+└── Wartune Reborn CDN (English v1.20261101)/
+    ├── res134-bmclas-sq.7road.net/
+    └── s134-bmclas-sq.7road.net/
+```
+
+### Option 2: Download từ nguồn
+Tìm file `Wartune Reborn CDN (English v1.20261101).zip` hoặc folder tương tự từ:
+- Nguồn gốc game
+- Community Wartune Reborn
+- Hoặc người bạn chia sẻ
+
+### Option 3: Tạo CDN tối thiểu
+Nếu chỉ cần chơi cơ bản, có thể tạo CDN tối thiểu với:
+- `s134-bmclas-sq.7road.net/client/` — Loading.swf và client files
+- `res134-bmclas-sq.7road.net/` — game assets (maps, images, sounds)
+
+## Kiểm tra CDN đúng vị trí:
+
+Sau khi copy/download, kiểm tra:
+```
+Wartune-Clean/
+└── Wartune Reborn CDN (English v1.20261101)/
+    ├── res134-bmclas-sq.7road.net/  ← phải có folder này
+    └── s134-bmclas-sq.7road.net/   ← phải có folder này
+```
+
+## Test CDN:
+
+Sau khi setup xong, mở browser và vào:
+```
+http://127.0.0.1:8090/cdn/icon/upcoming/sociaty.png
+```
+Nếu thấy image → CDN đúng vị trí.
+Nếu 404 → CDN sai vị trí hoặc thiếu files.
