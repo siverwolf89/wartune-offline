@@ -1,467 +1,329 @@
-"""Castelo: prédios, tecnologias, filas de construção, cobrança de ouro e recursos (docs/castelo.md).
+"""Regras do castelo sobre o ``PlayerSnapshot``: produção de ouro, armazém, população, filas de
+construção e templates de prédio. Quem chama grava as entidades alteradas numa ``save`` só.
 
-O upgrade (8203) e a construção de tecnologia (8202) são imediatos, como no oficial: o 4130 já sai
-com o template novo e a fila fica ocupada ``UpgradeTime`` segundos (151). Toda validação é daqui:
-dono do prédio, nível do jogador, pré-requisitos, fila livre e custo.
+Produção: o ouro rende ``goldYield`` por hora (conselho 901 + mina 101 + tecnologia de ouro) até o
+teto do armazém (301); ouro ganho por outras fontes pode passar do teto, e aí a produção só para
+(captura inglesa #1562: 56724 com teto 10000). O rendimento é acumulado sob demanda (``settle``):
+quem gasta ouro chama ``settle`` antes e grava personagem + castelo juntos.
 """
 
 from __future__ import annotations
 
-import random
+import math
+from collections.abc import Iterator
+from datetime import datetime, timedelta
 
-from ...domain import gameday
-from ...domain.models import Building, PlayerSnapshot
-from ...protocol.messages import wartune_pb2 as pb
-from ...services.ledger import pay
-from ...templates.repository import GameTemplates, Row
-from .. import buffs, rules
-from .. import castle as cs
-from ..builders import login as b
-from ..builders.army import castle_pawns, unlocked_pawns
-from ..builders.player import quest_update
-from ..castle import castle_yield
-from ..router import router
-from ..session import GameSession
-from .login import player_info
-from .player import balens_changed
-from .vip import free_cool
+from ..domain import gameday
+from ..domain.models import Building, BuildOrder, Castle, PlayerSnapshot
+from ..protocol.messages import wartune_pb2 as pb
+from ..templates.repository import GameTemplates, Row
+from . import buffs, mines, rules
+from .builders import login as b
+from .session import GameSession
 
-S_PLAYER, S_CHAT, S_ALERT, S_QUESTS = 3, 83, 111, 112
-S_BUILDINGS, S_ORDER_USE, S_ORDER_ADD, S_ORDER_QUICK, S_ORDER_LIST = 4130, 151, 104, 102, 4187
-S_IMPOSE, S_TRANSFER, S_CASTLE_TIME, S_ARMY_PAWN = 4242, 103, 4452, 100
-BUY_ORDER_PRICE = 395  # (cliente inglês) QueueBar.buyQueueItem: "mainBar.QueueBar.content" com 395
-IMPOSE_COOLDOWN = 3600  # só turco: city_city_upgrade #3, 151 remainTime 3600
-S_BLESSING = 4391  # BlessingMsg: bênção do seminário (8489)
-S_EFFECT, S_POLITICS, S_HERO_BLOOD = 110, 152, 113
-ATTR_EFFECT = 3  # 110.propertyType das tecnologias de atributo (só turco: teknoloji_upgrade #3)
-# (cliente) SeminaryBlessFrame: o giro mostra um número de 0 a 200 e a bênção só sobe se ele passar da atual; o
-# wiki (Blessing Wheel) só diz "a spinner (showing boosts)". (só turco: city_city_upgrade #140) o 1º giro do dia deu
-# 10 -> 50. TODO(inventado): o quanto sobe, sorteado entre os dois números (média 40, o visto);
-# ``game_settings.seminary_bless_gain`` troca
-BLESS_GAIN = (10, 70)
-_bless_rng = random.Random()  # os testes trocam
-# (visto) tempinfos: 111-113 ("Accelerate Building Construction Cooldown 1/3/7 times") e 763 ("Collect Levy")
-ACCELERATE, LEVY = 12, 42  # QuestCondictionInfos.CondictionType
+S_CASTLE_YIELD = 109
+COUNCIL, MINE, DEPOT, HOUSE, ACADEMY = 901, 101, 301, 1201, 501
+GOLD_TECH = ("13",)  # MasterType das tecnologias de ouro (1304, 2304): EffectTempInfos.Property1 por nível
+TECH = ("13", "14")  # MasterType das tecnologias: usam a fila de tecnologia
+BASE_GOLD_MAX = 10000  # teto sem armazém (inglês #124, antes de existir o 301)
+BUILD, TECH_ORDER, IMPOSE = 1, 2, 3  # OrderInfoMsg.orderType
+# (cliente) LevyView: cobrança a partir do 14. (visto) oficial_20261023-171155-1: o 4187 antes do 14 só tem a fila 1, e
+# a missão 230 que levou ao 14 mandou o 104 {orderId 2, orderType 3} (#5840)
+IMPOSE_GRADE = 14
+BUILD_ORDER_LIMIT = 2  # BuildingModel.buildOrderLimit
+TRANSFER = 1511
+CASTLE_READY = 20000  # noviceProcess logo depois do 8281 (prédios e fila iniciais)
 
 
-def _send_player(s: GameSession) -> None:
-    assert s.snapshot is not None
-    s.send(S_PLAYER, b.complete(player_info(s, s.snapshot)))
+def template(templates: GameTemplates, template_id: int) -> Row | None:
+    return templates.get("BuildingTempInfos", template_id)
 
 
-def _buildings(s: GameSession, only: list[Building]) -> pb.BuildingInfoListMsg:
-    snap = s.snapshot
-    assert snap is not None and snap.castle is not None
-    return b.buildings_msg(snap, s.ctx.templates, only, cs.impose_used(snap.castle, s.ctx.clock.now()))
+def grade_of(templates: GameTemplates, building: Building) -> int:
+    row = template(templates, building.template_id)
+    return int(row["BuildingGrade"]) if row else 0
 
 
-def _refuse(s: GameSession, code: int, why: str, **extra: object) -> None:
-    s.log.info(f"{code} recusado", motivo=why, **extra)
-
-
-@router.on(5015)
-async def castle_update(s: GameSession, _: object) -> None:
-    """Sincroniza recursos: acumula a produção no banco e manda o 109."""
-    snap = s.snapshot
-    assert snap is not None and snap.castle is not None
-    if snap.castle.produced_at is not None:
-        cs.settle(snap, s.ctx.templates, s.ctx.clock.now())
-        await s.ctx.characters.save(snap.character, snap.castle)
-    castle_yield(s)
-
-
-@router.on(8281)
-async def building_init(s: GameSession, _: object) -> None:
-    """Fim do tutorial na cidade externa: prédios iniciais e a fila de prédios (``sendInitBuildAndQueue``)."""
-    snap = s.snapshot
-    assert snap is not None and snap.castle is not None
-    now = s.ctx.clock.now()
-    cs.start_production(snap, now)
-    new = [] if next(cs.orders_of(snap, cs.BUILD), None) else [cs.new_order(snap, cs.BUILD, now, 1)]
-    await s.ctx.characters.save(snap.castle, *new)
-    castle_yield(s)
-    castle_yield(s)
-    s.send(S_ARMY_PAWN, castle_pawns(snap, s.ctx.templates))
-    s.send(S_BUILDINGS, _buildings(s, snap.buildings))
-    for order in new:  # o cliente acrescenta sem checar repetição: só a ordem recém-criada
-        s.send(S_ORDER_ADD, cs.order_info(order, now))
-
-
-def _check_target(s: GameSession, snap: PlayerSnapshot, target: Row) -> str | None:
-    if int(target["BuildingGrade"]) > int(_config(s, "BUILD_MAX_GRADE", 80)):
-        return "nível máximo"
-    if int(target["PlayerGrades"]) > snap.character.grades:
-        return "nível do jogador"
-    if cs.missing_requirements(snap, s.ctx.templates, target):
-        return "pré-requisito"
+def by_son_type(snap: PlayerSnapshot, templates: GameTemplates, son_type: int) -> Building | None:
+    for building in snap.buildings:
+        row = template(templates, building.template_id)
+        if row is not None and int(row["SonType"]) == son_type:
+            return building
     return None
 
 
-def _config(s: GameSession, name: str, default: int) -> int:
-    row = next(s.ctx.templates.find("ConfigInfos", ConfigName=name), None)
-    return int(row["ConfigValue"]) if row else default
+def first_grade(templates: GameTemplates, son_type: int) -> Row | None:
+    """``getMinGradeBuildingTemplete``: o nível 1 do tipo (o que o 8202 constrói)."""
+    return next(templates.find("BuildingTempInfos", SonType=son_type, BuildingGrade=1), None)
 
 
-async def _build(s: GameSession, code: int, building: Building | None, target: Row) -> None:
-    """Paga, troca o template, ocupa a fila e libera o que o nível novo libera (8202 e 8203)."""
-    snap = s.snapshot
-    assert snap is not None and snap.castle is not None
-    c, templates, now = snap.character, s.ctx.templates, s.ctx.clock.now()
-    why = _check_target(s, snap, target)
-    order = cs.free_order(snap, cs.order_type_for(target), now)
-    gold, crystals = int(target["GoldConsume"]), int(target["CrystalsConsume"])
-    before = cs.yield_msg(snap, templates, now)  # já conta a produção pendente
-    if why is None and order is None:
-        why = "fila ocupada"
-    if why is None and (before.goldTotalCount < gold or c.crystals < crystals):
-        why = "recursos"
-    if why is not None:
-        _refuse(s, code, why, template=target["TemplateId"])
-        return
-    assert order is not None
-    cs.settle(snap, templates, now)
-    c.gold, c.crystals = c.gold - gold, c.crystals - crystals
-    if building is None:
-        building = Building(c.id or 0, int(target["TemplateId"]))
-        snap.buildings.append(building)
-    building.template_id = int(target["TemplateId"])
-    order.begin_at, order.need_time = now, int(target["UpgradeTime"])
-    unlocked = cs.unlock(snap, templates, building)
-    quests = rules.update_building_quests(snap, templates)
-    await s.ctx.characters.save(c, snap.castle, building, order, *unlocked, *quests)
-
-    paid = pb.CastleYieldMsg()
-    paid.CopyFrom(before)
-    paid.goldTotalCount, paid.crystalsCount = before.goldTotalCount - gold, before.crystalsCount - crystals
-    s.send(cs.S_CASTLE_YIELD, paid)
-    after = cs.yield_msg(snap, templates, now)
-    grade, attr_tech = int(target["BuildingGrade"]), target["MasterType"] == rules.TECH_ATTR
-    # o efeito sai e volta: (dedução) o 1º 110 é o nível velho negativo (só turco: teknoloji_upgrade #3/#6, -324 e
-    # +342 no Hero MATK 18 -> 19; no 0 -> 1 do inglês é -0 = 0). Só o novo quando o prédio nasce (8202)
-    steps = ([(grade - 1, -1, paid)] if code == 8203 else []) + [(grade, 1, after)]
-    bless = c.seminary_effect
-    if (tech := cs.gold_tech(templates, target)) is not None:
-        # (visto) oficial_20261023-231733-1 #3971-#3978, Gold Production 0 -> 1: cada efeito com 110 (PropertyType1,
-        # ouro do nível), 109 e 152; depois o 109 de sempre. (dedução) o 110 do nível velho vai 0, como na bênção
-        # (só turco: city_city_upgrade #132)
-        for g, sign, msg in steps:
-            value = rules.boosted(tech[1] * g, bless) if sign > 0 else 0
-            s.send(S_EFFECT, pb.PropertyUpdatedMsg(propertyType=tech[0], value=value))
-            s.send(cs.S_CASTLE_YIELD, msg)
-            s.send(S_POLITICS, cs.politics_msg(snap, templates))
-    elif attr_tech:
-        # (só turco: teknoloji_upgrade #2-#10) cada efeito com 110 tipo 3 e 150 (o 4902 antes do 150 sai no
-        # GameSession.send); o 109 final sai mesmo sem mudança. O cliente ignora o tipo 3 (PlayerEffectHelper)
-        effect = templates.get("EffectTempInfos", int(target["Property1"])) or {}
-        per, kind = int(effect.get("Property1", 0)), int(effect.get("PropertyType1", 0))
-        troop = kind - (rules.ADV_TECH if kind >= 2 * rules.ADV_TECH else 0) in rules.TROOP_TECH
-        for g, sign, _ in steps:
-            _attr_step(s, sign * rules.boosted(per * g, bless), troop)
-        if troop:  # (visto) captura 20261029-121453-1 #644-#653: um 4902 depois do último 100, antes do 109
-            from .systems import send_fight_add  # systems importa este módulo
-
-            send_fight_add(s)
-    if after != paid or attr_tech:  # o oficial manda o segundo 109 só quando rendimento/teto/população mudam
-        s.send(cs.S_CASTLE_YIELD, after)
-    # nível do quartel que libera um tipo de tropa (NeedBuilding = o template novo): 100 com todas as tropas do
-    # castelo e o tipo novo com 0, antes do 151 (tutorial_en #2208-#2213, Barracks Lvl. 4: 109, 100, 151, 4130, 83);
-    # subir sem liberar nada não manda o 100 (tutorial_en #1577-#1581, Barracks Lvl. 2)
-    fresh = [p for p in unlocked_pawns(snap, templates) if _need_building(templates, p.template_id) in {
-        b.template_id for b in (building, *unlocked)}]  # fmt: skip
-    if fresh:
-        s.send(S_ARMY_PAWN, castle_pawns(snap, templates))
-    s.send(S_ORDER_USE, cs.order_info(order, now))
-    s.send(S_BUILDINGS, _buildings(s, [building, *unlocked]))
-    # texto do oficial inglês (83, tutorial_en #594: "Town Hall has been upgraded to Lvl. 2")
-    text = f"{target['BuildingName']} has been upgraded to Lvl. {target['BuildingGrade']}"
-    s.send(S_CHAT, pb.ChatChannelMsg(channel=3, encodeMsg=text))
-    if quests:
-        s.send(S_QUESTS, quest_update(quests, rules.quest_bitmap(snap)))
-
-
-def _need_building(templates: GameTemplates, pawn_template: int) -> int:
-    return int((templates.get("PawnTempInfos", pawn_template) or {}).get("NeedBuilding") or 0)
-
-
-@router.on(8203)
-async def building_upgrade(s: GameSession, msg: pb.BuildingOptionReqMsg) -> None:
-    snap = s.snapshot
-    assert snap is not None
-    building = next((x for x in snap.buildings if x.id == msg.buildingId and x.id), None)
-    row = cs.template(s.ctx.templates, building.template_id) if building else None
-    target = cs.template(s.ctx.templates, int(row["NextGradeTemplateId"] or 0)) if row else None
-    if building is None or target is None:
-        _refuse(s, 8203, "prédio inexistente ou no máximo", building=msg.buildingId)
-        return
-    await _build(s, 8203, building, target)
-
-
-@router.on(8202)
-async def building_create(s: GameSession, msg: pb.BuildingOptionReqMsg) -> None:
-    """Só tecnologias (SeminaryFrameBottomView): constrói o nível 1 de um tipo que ainda não existe."""
-    snap = s.snapshot
-    assert snap is not None
-    target = cs.first_grade(s.ctx.templates, msg.sonType)
-    if target is None or target["MasterType"] not in cs.TECH or cs.by_son_type(snap, s.ctx.templates, msg.sonType):
-        _refuse(s, 8202, "tipo inválido ou já existe", son_type=msg.sonType)
-        return
-    await _build(s, 8202, None, target)
-
-
-@router.on(8279)
-async def load_orders(s: GameSession, _: object) -> None:
-    assert s.snapshot is not None
-    s.send(S_ORDER_LIST, b.complete(cs.order_list(s.snapshot, s.ctx.clock.now())))
-
-
-@router.on(5172)
-async def order_quick(s: GameSession, msg: pb.BuildingReqMsg) -> None:
-    """Acelera com diamante: 5 por 10 minutos (``cs.quick_cost``). index 1 = só diamante, 2 = vinculado primeiro,
-    0 = privilégio VIP grátis (*(cliente)* ``QueueBar``/``SeminaryFrameBottomView`` mandam index 0 só com VIP:
-    ``vip.free_cool``). orderId 0 = todas as filas (prédio e tecnologia/hoc viện)."""
-    snap = s.snapshot
-    assert snap is not None
-    c, now = snap.character, s.ctx.clock.now()
-    if msg.orderId:
-        orders = [o for o in snap.orders if o.order_id == msg.orderId and o.remain(now) > 0]
-    else:
-        orders = [o for o in snap.orders if o.remain(now) > 0]
-    cost = sum(cs.quick_cost(o.remain(now)) for o in orders)
-    free = msg.index == 0 and free_cool(s, snap)
-    valid = bool(orders) and (msg.index in (1, 2) or free)  # validar antes: pay() já debita
-    ref = f"order:{msg.orderId}"
-    entry = pay(c, cost, bind=msg.index == 2, reason="order_quick", ref=ref, now=now) if valid and not free else None
-    if not valid or (entry is None and not free):
-        _refuse(s, 5172, "sem ordem, VIP ou sem diamante", order=msg.orderId, index=msg.index, cost=cost)
-        return
-    for o in orders:
-        o.begin_at, o.need_time = now, 0
-    # (visto) tempinfos: Para1 1 = cs.BUILD (fila de prédio), Title "... 1 time" = 1 por ação;
-    # (cliente) NewbieBaseActionMediator.as case 12 = QueueBar
-    build = any(o.order_type == cs.BUILD for o in orders)
-    quests = rules.quest_event(snap, s.ctx.templates, ACCELERATE, cs.BUILD, 1) if build else []
-    await s.ctx.characters.save(c, *([entry] if entry else []), *orders, *quests)
-    _send_player(s)
-    from . import events  # handlers.events importa login, que importa este módulo
-
-    # LeedTemp 15 "Consume Balens/Bound Balens": (visto, só turco: replay #1288-#1294) 3, 4152 (totalNum 25), 150,
-    # 4434, 111, 102 e o 83 da devoção ("Your devotion level has increased to N.", tutorial_en #16); aqui o 83 vai
-    # logo depois do 4152, como nos outros leeds
-    # chamado aqui para sair antes do 111/102, como na captura; o gancho geral do on_packet (session.py) vê o leed
-    # já feito no dia e não repete. VIP grátis (index 0) não gasta diamante: não conta
-    if entry is not None:
-        await events.leed_done(s, events.BALEN_LEED)
-        balens_changed(s)  # (visto) oficial_20261024-191924-1 #1341-#1346: 3, 150, 4434, 111, 102 (leed já feito)
-    s.send(S_ALERT, pb.ChatChannelMsg(channel=7, encodeMsg="Cooldown successful."))  # (visto) 191924 #1345
-    s.send(S_ORDER_QUICK, pb.OrderQuickRspMsg(orderInfo=[cs.order_info(o, now) for o in orders]))
-    if quests:
-        s.send(S_QUESTS, quest_update(quests, rules.quest_bitmap(snap)))
-
-
-@router.on(5175)
-async def order_add(s: GameSession, msg: pb.PayTypeMsg) -> None:
-    """Compra a segunda fila de prédios (395 diamantes; payType 0 = pode usar vinculado)."""
-    snap = s.snapshot
-    assert snap is not None
-    c, now = snap.character, s.ctx.clock.now()
-    if sum(1 for _ in cs.orders_of(snap, cs.BUILD)) >= cs.BUILD_ORDER_LIMIT:
-        _refuse(s, 5175, "limite de filas")
-        return
-    entry = pay(c, BUY_ORDER_PRICE, bind=msg.payType == 0, reason="order_add", ref="build_order", now=now)
-    if entry is None:
-        _refuse(s, 5175, "sem diamante")
-        return
-    order = cs.new_order(snap, cs.BUILD, now)
-    await s.ctx.characters.save(c, entry, order)
-    _send_player(s)
-    s.send(S_ORDER_ADD, cs.order_info(order, now))
-
-
-@router.on(8327)
-async def gold_impose(s: GameSession, _: object) -> None:
-    """Cobrança de ouro no conselho (LevyView): 901.Property1*6 + mina.Property1*3, 5 por dia,
-    fila tipo 3 ocupada por 1 hora. (só turco: login.json/city) 46.620 = 7320*6 + 900*3; (visto)
-    oficial_20261023-171155-1 #5876: 11.280 = 1880*6."""
-    snap = s.snapshot
-    assert snap is not None and snap.castle is not None
-    c, templates, now = snap.character, s.ctx.templates, s.ctx.clock.now()
-    council = cs.by_son_type(snap, templates, cs.COUNCIL)
-    cs.impose_order(snap, now)  # chegou ao 14 sem ``push_level`` (EXP de pacote, ``player.granted``): a fila nasce aqui
-    order, used = cs.free_order(snap, cs.IMPOSE, now), cs.impose_used(snap.castle, s.ctx.clock.now())
-    if council is None or order is None or used >= b.MAX_IMPOSE or c.grades < cs.IMPOSE_GRADE:
-        _refuse(s, 8327, "sem conselho, fila ocupada, sem cobranças ou nível", used=used)
-        return
-    gold = cs.levy_gold(snap, templates)
-    cs.settle(snap, templates, now)  # antes de somar: a cobrança pode passar do teto
-    c.gold += gold
-    snap.castle.impose_used, snap.castle.imposed_at = used + 1, now
-    order.begin_at, order.need_time = now, IMPOSE_COOLDOWN
-    # (visto) tempinfos: 763 = tipo 42, Para1 0, "Collect Levy" no Town Hall; (cliente) case 16 = levyBtn
-    quests = rules.quest_event(snap, templates, LEVY, 0, 1)  # cada cobrança conta 1 (dedução)
-    await s.ctx.characters.save(c, snap.castle, order, *quests)
-    # (visto) oficial_20261023-171155-1 #5875-#5880: 112 da missão 763, 109, 111, 151, 4242 e 83, com o texto
-    # "Successfully levied 11,280 gold!"
-    if quests:
-        s.send(S_QUESTS, quest_update(quests, rules.quest_bitmap(snap)))
-    castle_yield(s)
-    text = f"Successfully levied {gold:,} gold!"
-    s.send(S_ALERT, pb.ChatChannelMsg(channel=7, encodeMsg=text))
-    s.send(S_ORDER_USE, cs.order_info(order, now))  # antes do 4242: a LevyView redesenha nele
-    s.send(S_IMPOSE, pb.GoldImposeMsg(leftImpose=used + 1, maxImpose=b.MAX_IMPOSE))
-    s.send(S_CHAT, pb.ChatChannelMsg(channel=3, encodeMsg=text))
-
-
-@router.on(5174)
-async def transfer_energy(s: GameSession, msg: pb.PayTypeMsg) -> None:
-    """Enche a energia de teleporte (TransferBuildFrame): (máximo - atual)/5 diamantes; payType 2 = vinculado."""
-    snap = s.snapshot
-    assert snap is not None and snap.castle is not None
-    c, castle, now = snap.character, snap.castle, s.ctx.clock.now()
-    top = cs.energy_max(s.ctx.templates)
-    cost = (top - castle.energy) // 5
-    entry = pay(c, cost, bind=msg.payType == 2, reason="transfer_energy", ref="castle", now=now) if cost > 0 else None
-    if entry is None:
-        _refuse(s, 5174, "energia cheia ou sem diamante", energy=castle.energy)
-        return
-    castle.energy = top
-    await s.ctx.characters.save(c, castle, entry)
-    _send_player(s)
-    s.send(S_TRANSFER, pb.TransInfoMsg(currentEnergy=castle.energy, remainTime=0))
-
-
-@router.on(5173)
-async def transfer_cool(s: GameSession, _: pb.PayTypeMsg) -> None:
-    # sem chamador no cliente decompilado e sem recarga de teleporte aqui: só devolve o estado
-    assert s.snapshot is not None and s.snapshot.castle is not None
-    s.send(S_TRANSFER, pb.TransInfoMsg(currentEnergy=s.snapshot.castle.energy, remainTime=0))
-
-
-@router.on(8562)
-async def castle_time_cancel(s: GameSession, _: object) -> None:
-    """Cancela a trégua do castelo (buff 2001; ``PlayerBufferManager.removeBuffer``: o jogador tirou o ícone ou o
-    relógio chegou a 0): grava o fim agora e confirma com o 4452 zerado, que tira o ícone."""
-    assert s.snapshot is not None
-    if (st := buffs.stop(s.snapshot, buffs.PROTECTION, s.ctx.clock.now())) is not None:
-        await s.ctx.characters.save(st)
-    s.send(S_CASTLE_TIME, pb.BaseCastleMsg(defenceLefttime=0))
-
-
-def _attr_step(s: GameSession, value: int, troop: bool) -> None:
-    """Um 110 tipo 3 de tecnologia de atributo e o exército. Herói: 110 e 150 (com o 4902). Tropa (só turco:
-    city_city_upgrade #52-#59): o 110 repetido, 150 sem o 4902 e o 100 das tropas do castelo; (dedução) o 110 vai uma
-    vez por tropa do 100 e mais uma (5 no 100, 6 no turco)."""
-    from .player import _army  # player importa castle (game)
-
-    snap = s.snapshot
-    assert snap is not None
-    pawns = castle_pawns(snap, s.ctx.templates) if troop else None
-    for _ in range(len(pawns.armyPawn) + 1 if pawns is not None else 1):
-        s.send(S_EFFECT, pb.PropertyUpdatedMsg(propertyType=ATTR_EFFECT, value=value))
-    _army(s, cards=not troop)
-    if pawns is not None:
-        s.send(S_ARMY_PAWN, pawns)
-
-
-HERO_HP = 145  # rules.HERO_TECH: "Live"
-
-
-def _hp_drop(s: GameSession, old: int, building: Building) -> None:
-    """(só turco: city_city_upgrade #37-#41) sem a tecnologia de HP a vida passa do máximo: o excesso volta à reserva
-    (hp 23362 -> 22808, blood +554) e sai no 113 antes do 110 negativo."""
-    snap, templates, now = s.snapshot, s.ctx.templates, s.ctx.clock.now()
-    assert snap is not None and snap.leader is not None
-    c, leader = snap.character, snap.leader
-    new, c.seminary_effect = c.seminary_effect, old
-    before = b.hero_hp(leader, rules.leader_stats(snap, templates, now).live)
-    at = snap.buildings.index(building)
-    snap.buildings.pop(at)
-    after = b.hero_hp(leader, rules.leader_stats(snap, templates, now).live)
-    snap.buildings.insert(at, building)
-    c.seminary_effect = new
-    if before > after:
-        leader.blood += before - after
-        leader.hp = after
-        hero = pb.SimpleHeroInfoMsg(heroId=leader.id or 0, hp=after, blood=leader.blood, bloodId=leader.blood_id)
-        s.send(S_HERO_BLOOD, hero)
-
-
-def _rebless(s: GameSession, old: int) -> None:
-    """(só turco: city_city_upgrade #14-#137) cada tecnologia já subida sai de novo com a bênção velha (negativa) e a
-    nova: herói (141-146), tropa (120-124), na ordem do tipo, e o ouro com 110 (0), 109 sem ele, 152, 110, 109, 152."""
-    from .player import hp_pack  # player importa castle (game)
-
-    snap, templates = s.snapshot, s.ctx.templates
-    assert snap is not None
-    new = snap.character.seminary_effect
-    techs = sorted(
-        (t for t in rules.attr_techs(snap, templates) if t[2]), key=lambda t: (t[0] in rules.TROOP_TECH, t[0])
-    )
-    pack = 0
-    for kind, _, base, building in techs:
-        troop = kind in rules.TROOP_TECH
-        hp = kind == HERO_HP and snap.leader is not None
-        if hp:
-            _hp_drop(s, old, building)
-        _attr_step(s, -rules.boosted(base, old), troop)
-        hp_pack(s, pack)  # (só turco: #48) o 83 da cura sai depois do passo seguinte
-        pack = rules.heal_hero(snap, templates, s.ctx.clock.now()) if hp else 0  # o 150 do +600 já vem cheio (#44)
-        _attr_step(s, rules.boosted(base, new), troop)
-    hp_pack(s, pack)
-    for building in snap.buildings:
-        row = cs.template(templates, building.template_id)
-        if row is None or (tech := cs.gold_tech(templates, row)) is None or not int(row["BuildingGrade"]):
+def missing_requirements(snap: PlayerSnapshot, templates: GameTemplates, target: Row) -> list[str]:
+    """``PreTemplateId`` ("50101,90105"): cada pré-requisito precisa existir com nível suficiente."""
+    missing = []
+    for pre_id in filter(None, target.get("PreTemplateId", "").split(",")):
+        pre = template(templates, int(pre_id))
+        if pre is None:
             continue
-        value = rules.boosted(tech[1] * int(row["BuildingGrade"]), new)
-        now = s.ctx.clock.now()
-        without = cs.yield_msg(snap, templates, now)
-        without.goldYield -= value
-        s.send(S_EFFECT, pb.PropertyUpdatedMsg(propertyType=tech[0], value=0))
-        s.send(cs.S_CASTLE_YIELD, without)
-        s.send(S_POLITICS, cs.politics_msg(snap, templates))
-        s.send(S_EFFECT, pb.PropertyUpdatedMsg(propertyType=tech[0], value=value))
-        s.send(cs.S_CASTLE_YIELD, cs.yield_msg(snap, templates, now))
-        s.send(S_POLITICS, cs.politics_msg(snap, templates))
+        own = by_son_type(snap, templates, int(pre["SonType"]))
+        if own is None or grade_of(templates, own) < int(pre["BuildingGrade"]):
+            missing.append(pre_id)
+    return missing
 
 
-@router.on(8489)
-async def seminary_bless(s: GameSession, _: object) -> None:
-    """Bênção do seminário (``SeminaryBlessFrame``): gasta cristais e sobe a bênção (``BLESS_GAIN``) até
-    ``Blessing_Max``; ``Blessing_Buffer`` (10, "默认祝福效果") é a de todo dia às 5h (``daily.BLESS_BASE``).
+def gold_tech(templates: GameTemplates, row: Row) -> tuple[int, int] | None:
+    """(PropertyType1, ouro por nível) do efeito de uma tecnologia de ouro; o tipo é o ``propertyType`` do 110."""
+    if row["MasterType"] not in GOLD_TECH:
+        return None
+    effect = templates.get("EffectTempInfos", int(row["Property1"])) or {}
+    return int(effect.get("PropertyType1", 0)), int(effect.get("Property1", 0))
 
-    Sempre responde 4391, também na recusa, com o valor atual: sem ele o cliente não reabre fechar e confirmar.
-    O custo (``Blessing_Cast``) é do ConfigInfos; o ``Blessing_ItemId`` não entra, o botão só confere cristais.
-    Resposta (só turco: city_city_upgrade #13-#142): 109 dos cristais, as tecnologias de novo (``_rebless``), 3,
-    4152 do leed 33, 4391 e 83 da devoção; o 3 seguinte (#142) é do 5158 (o inglês também abre com ele: tutorial_en
-    #2089), e o 109 do fim (#148, igual ao #136) é a resposta do 5015."""
+
+def tech_effects(snap: PlayerSnapshot, templates: GameTemplates) -> list[tuple[int, int]]:
+    """(``propertyType`` do 110, ouro) de cada tecnologia de ouro com nível, com a bênção (``rules.boosted``; só
+    turco: city_city_upgrade #133-#136, 300 -> 330, 450)."""
+    out = []
+    for building in snap.buildings:
+        row = template(templates, building.template_id)
+        if row is not None and (tech := gold_tech(templates, row)) is not None and int(row["BuildingGrade"]):
+            out.append((tech[0], rules.boosted(tech[1] * int(row["BuildingGrade"]), snap.character.seminary_effect)))
+    return out
+
+
+def tech_gold(snap: PlayerSnapshot, templates: GameTemplates) -> int:
+    return sum(gold for _, gold in tech_effects(snap, templates))
+
+
+def gold_yield(snap: PlayerSnapshot, templates: GameTemplates) -> int:
+    total = tech_gold(snap, templates)
+    for building in snap.buildings:
+        row = template(templates, building.template_id)
+        if row is not None and int(row["SonType"]) in (COUNCIL, MINE):
+            total += int(row["Property1"])
+    # a captura inglesa bate exato com prefeitura + minas (#579 120, #591 280, #772 1040, #2744 2280), sem guilda;
+    # TODO(inventado): a habilidade "Gold Boost" da guilda ("Gold Production +N%") sobre o total (nenhuma captura)
+    total += mines.mine_gold(snap, templates)
+    boost = rules.guild_skills(snap.character, templates).get(rules.GUILD_GOLD, 0)
+    return total * (100 + boost) // 100
+
+
+def gold_max(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> int:
+    """Teto do armazém (301), + o Gold Expansion Scroll ("Warehouse Capacity +{Grades}%", ``buffs.GOLD_MAX``)."""
+    depot = by_son_type(snap, templates, DEPOT)
+    row = template(templates, depot.template_id) if depot else None
+    return buffs.boost(int(row["Property2"]) if row else BASE_GOLD_MAX, snap, buffs.GOLD_MAX, now)
+
+
+def pending_gold(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> tuple[int, datetime | None]:
+    """Ouro produzido desde ``produced_at`` e o novo marco (guarda a fração de hora que sobrou)."""
+    castle, gold = snap.castle, snap.character.gold
+    if castle is None or castle.produced_at is None:
+        return 0, None
+    per_hour, cap = gold_yield(snap, templates), gold_max(snap, templates, now)
+    if per_hour <= 0 or gold >= cap or now <= castle.produced_at:
+        return 0, max(now, castle.produced_at)
+    gain = int(per_hour * (now - castle.produced_at).total_seconds() // 3600)
+    if gold + gain >= cap:
+        return cap - gold, now
+    return gain, castle.produced_at + timedelta(seconds=gain * 3600 / per_hour)
+
+
+def settle(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> None:
+    """Acumula a produção no ouro do personagem (grave personagem e castelo juntos). Passou o refresh de
+    12 h das minas: o ouro até o fim do ciclo sai com a taxa delas e o ciclo novo começa (``mines.next_cycle``:
+    ``now`` no mapa do castelo, o do mundo num mapa do mundo), sem ocupação (``mines.occupied`` só vale no ciclo
+    atual)."""
+    if snap.castle is not None:
+        snap.castle.mines_at = mines.cycle_start(snap)  # castelo de antes da 0018 fixa o ciclo
+        if now >= mines.cycle_end(snap):
+            _settle(snap, templates, mines.cycle_end(snap))
+            snap.castle.mines_at = mines.next_cycle(snap, now)
+    _settle(snap, templates, now)
+
+
+def _settle(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> None:
+    gain, mark = pending_gold(snap, templates, now)
+    if snap.castle is not None and mark is not None:
+        snap.character.gold += gain
+        snap.castle.produced_at = mark
+
+
+def start_production(snap: PlayerSnapshot, now: datetime) -> None:
+    if snap.castle is not None and snap.castle.produced_at is None:
+        snap.castle.produced_at = now
+
+
+def yield_msg(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> pb.CastleYieldMsg:
+    gain, _ = pending_gold(snap, templates, now)
+    used, top = rules.population(snap, templates, now)
+    return pb.CastleYieldMsg(
+        goldYield=gold_yield(snap, templates),
+        goldTotalCount=snap.character.gold + gain,
+        goldMax=gold_max(snap, templates, now),
+        curPopulation=used,
+        maxPopulation=top,
+        crystalsCount=snap.character.crystals,
+    )
+
+
+def castle_yield(s: GameSession) -> None:
+    """109: ouro, teto, população e cristais (o cliente atualiza a barra de recursos)."""
     assert s.snapshot is not None
-    c, now = s.snapshot.character, s.ctx.clock.now()
-    cost = _config(s, "Blessing_Cast", 2000)
-    top = _config(s, "Blessing_Max", 200)
-    count = c.bless_count_today(now)
-    if c.seminary_effect >= top or c.crystals < cost:
-        s.log.info("8489 recusado", bencao=c.seminary_effect, cristais=c.crystals)
-        s.send(S_BLESSING, pb.BlessingMsg(increase=c.seminary_effect, usedCount=count))
-        return
-    from . import events  # handlers.events importa login, que importa este módulo
-    from .player import _player  # player importa castle (game)
+    s.send(S_CASTLE_YIELD, yield_msg(s.snapshot, s.ctx.templates, s.ctx.clock.now()))
 
-    c.crystals -= cost
-    castle_yield(s)  # ainda com a bênção velha (#13)
-    old = c.seminary_effect
-    lo, hi = s.ctx.world.settings.get("seminary_bless_gain") or BLESS_GAIN
-    c.seminary_effect = min(top, old + _bless_rng.randint(int(lo), int(hi)))
-    c.seminary_count, c.seminary_day = count + 1, gameday.today(now)
-    quests = rules.quest_event(s.snapshot, s.ctx.templates, rules.SEMINARY_CONDITION, 0, 1)  # missão 57 (8489)
-    await s.ctx.characters.save(c, *quests)
-    _rebless(s, old)
-    if s.snapshot.leader is not None:
-        await s.ctx.characters.save(s.snapshot.leader)
-    _player(s)
-    devotion = events.devotion(s)
-    # LeedTemp 33 "Spin the Blessing Wheel" é esta bênção
-    await events.leed_done(s, events.WHEEL_LEED, say=False)
-    s.send(S_BLESSING, b.complete(pb.BlessingMsg(increase=c.seminary_effect, usedCount=c.seminary_count)))
-    if events.devotion(s) != devotion:
-        events.say_devotion(s)
-    if quests:
-        s.send(S_QUESTS, quest_update(quests, rules.quest_bitmap(s.snapshot)))
+
+def politics_msg(snap: PlayerSnapshot, templates: GameTemplates) -> pb.CastleYieldMsg:
+    """152 (conselho): o rendimento dos prédios e uma linha por mina ocupada. Como no inglês (#751,
+    #804), ``goldYield`` e ``goldTotalCount`` ficam só com os prédios e ``goldWildLandYield`` em 0. A tecnologia de
+    ouro também fica fora: (visto) oficial_20261023-231733-1 #3974/#3977, 2200 antes e depois do Gold Production 1."""
+    total = gold_yield(snap, templates) - mines.mine_gold(snap, templates) - tech_gold(snap, templates)
+    msg = pb.CastleYieldMsg(goldYield=total, goldWildLandYield=0, goldTechnology=0, goldWonder=0)
+    msg.goldTotalCount = total
+    msg.wildYield.extend(mines.mine_yield(snap, templates))
+    return msg
+
+
+def energy_max(templates: GameTemplates) -> int:
+    """Teto da energia de teleporte: Property2 do prédio de transferência (1511, id -11 no cliente)."""
+    # ponytail: sem o bônus de raça/efeitos do limite (PlayerEffect.getTransferPowerLimitAddition)
+    row = first_grade(templates, TRANSFER)
+    return int(row["Property2"]) if row else 500
+
+
+def impose_used(castle: Castle, now: datetime) -> int:
+    """Cobranças de ouro (8327) já feitas hoje; o contador zera na virada do dia."""
+    if not gameday.same_day(castle.imposed_at, now):
+        return 0
+    return castle.impose_used
+
+
+def levy_gold(snap: PlayerSnapshot, templates: GameTemplates) -> int:
+    """Ouro de uma cobrança (8327): conselho.Property1*6 + mina.Property1*3 (0 sem conselho)."""
+    council, mine = by_son_type(snap, templates, COUNCIL), by_son_type(snap, templates, MINE)
+    if council is None:
+        return 0
+    p1 = int((template(templates, council.template_id) or {}).get("Property1", 0))
+    return p1 * 6 + (int((template(templates, mine.template_id) or {}).get("Property1", 0)) if mine else 0) * 3
+
+
+# --- filas ---------------------------------------------------------------------------------------
+
+
+def orders_of(snap: PlayerSnapshot, order_type: int) -> Iterator[BuildOrder]:
+    return (o for o in snap.orders if o.order_type == order_type)
+
+
+def free_order(snap: PlayerSnapshot, order_type: int, now: datetime) -> BuildOrder | None:
+    return next((o for o in orders_of(snap, order_type) if o.remain(now) <= 0), None)
+
+
+def order_type_for(row: Row) -> int:
+    return TECH_ORDER if row["MasterType"] in TECH else BUILD
+
+
+def new_order(snap: PlayerSnapshot, order_type: int, now: datetime, order_id: int | None = None) -> BuildOrder:
+    number = order_id or max((o.order_id for o in snap.orders), default=0) + 1
+    order = BuildOrder(snap.character.id or 0, number, order_type, now)
+    snap.orders.append(order)
+    return order
+
+
+def quick_cost(remain: int) -> int:
+    """(cliente inglês) ``QueueItem`` (clique na fila): 5 diamantes a cada 10 minutos (ou fração) que faltam."""
+    return math.ceil(remain / 600) * 5
+
+
+def order_info(order: BuildOrder, now: datetime) -> pb.OrderInfoMsg:
+    return pb.OrderInfoMsg(orderId=order.order_id, orderType=order.order_type, remainTime=order.remain(now))
+
+
+def order_full(order: BuildOrder, now: datetime) -> pb.OrderInfoMsg:
+    """Com dono, início e duração: 4155 (login) e 4187 (8279)."""
+    msg = order_info(order, now)
+    msg.userId, msg.beginTime, msg.needTime = order.character_id, b.fmt_time(order.begin_at), order.need_time
+    return msg
+
+
+def impose_order(snap: PlayerSnapshot, now: datetime) -> BuildOrder | None:
+    """Cria a fila de cobrança (número 2) quem chegou ao ``IMPOSE_GRADE`` e ainda não tem; ``None`` se não criou."""
+    if snap.character.grades < IMPOSE_GRADE or next(orders_of(snap, IMPOSE), None) is not None:
+        return None
+    taken = any(o.order_id == 2 for o in snap.orders)
+    return new_order(snap, IMPOSE, now, None if taken else 2)
+
+
+def order_list(snap: PlayerSnapshot, now: datetime) -> pb.BuildOrderList:
+    return pb.BuildOrderList(buildOrder=[order_full(o, now) for o in snap.orders])
+
+
+# --- carga ---------------------------------------------------------------------------------------
+
+
+def unlock(snap: PlayerSnapshot, templates: GameTemplates, building: Building) -> list[Building]:
+    """``NextTemplateId`` libera outro prédio (academia nível N -> tecnologia nível 0, quartel 2 -> casa).
+
+    Olha todos os níveis até o atual, para completar personagens antigos.
+    """
+    row = template(templates, building.template_id)
+    if row is None:
+        return []
+    new = []
+    for level in templates.find("BuildingTempInfos", SonType=row["SonType"]):
+        target = template(templates, int(level.get("NextTemplateId") or 0))
+        if target is None or int(level["BuildingGrade"]) > int(row["BuildingGrade"]):
+            continue
+        if by_son_type(snap, templates, int(target["SonType"])) is None:
+            new.append(Building(snap.character.id or 0, int(target["TemplateId"])))
+            snap.buildings.append(new[-1])
+    return new
+
+
+LEVEL_BUILDING = 3  # UpGradeTempInfos.Types: o nível do jogador (Grades) faz nascer o prédio ActiveObject
+CLIENT_BUILDINGS = range(1501, 1512)  # sonTypes que o próprio cliente cria (o 150501 do nível 35)
+
+
+def level_buildings(snap: PlayerSnapshot, templates: GameTemplates) -> list[Building]:
+    """Os prédios que o nível do jogador já liberou e ainda não existem: (template) ``UpGradeTempInfos`` tipo 3
+    (depósito no 9, academia no 18, Gold Refinery no 24); (visto) tutorial_en #2246, o 30101 na subida para o 9, e
+    oficial_20261023-231733-1 #3944, o 50101 na subida para o 18."""
+    new = []
+    for row in templates.find("UpGradeTempInfos", Types=LEVEL_BUILDING):
+        target = template(templates, int(row["ActiveObject"]))
+        if target is None or int(row["Grades"]) > snap.character.grades:
+            continue
+        son = int(target["SonType"])
+        if son not in CLIENT_BUILDINGS and by_son_type(snap, templates, son) is None:
+            new.append(Building(snap.character.id or 0, int(target["TemplateId"])))
+            snap.buildings.append(new[-1])
+    return new
+
+
+def tech_order(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> BuildOrder | None:
+    """A fila de tecnologia nasce com a academia: (visto) oficial_20261023-231733-1 #3943, 104 {orderId 3,
+    orderType 2} entre o 4130 da tecnologia e o da academia."""
+    if by_son_type(snap, templates, ACADEMY) is None or next(orders_of(snap, TECH_ORDER), None) is not None:
+        return None
+    return new_order(snap, TECH_ORDER, now, None if any(o.order_id == 3 for o in snap.orders) else 3)
+
+
+def ensure(snap: PlayerSnapshot, templates: GameTemplates, now: datetime) -> list[object]:
+    """No login: filas, os prédios do nível e o que já devia ter sido liberado.
+
+    A fila de prédios (1) e a produção nascem no 8281 do tutorial; quem já passou dele (ou
+    pulou o tutorial) recebe aqui. Os números seguem o oficial: 1 prédio, 2 cobrança, 3 tecnologia. A de cobrança
+    só do ``IMPOSE_GRADE`` em diante e a de tecnologia com a academia (as duas também na subida de nível).
+    """
+    changed: list[object] = []
+    ready = snap.character.novice_process >= CASTLE_READY
+    if (order := impose_order(snap, now)) is not None:
+        changed.append(order)
+    if ready and next(orders_of(snap, BUILD), None) is None:
+        changed.append(new_order(snap, BUILD, now, None if any(o.order_id == 1 for o in snap.orders) else 1))
+    changed += level_buildings(snap, templates)
+    for building in list(snap.buildings):
+        changed += unlock(snap, templates, building)
+    if (order := tech_order(snap, templates, now)) is not None:
+        changed.append(order)
+    if ready and snap.castle is not None and snap.castle.produced_at is None:
+        start_production(snap, now)
+        changed.append(snap.castle)
+    return changed
